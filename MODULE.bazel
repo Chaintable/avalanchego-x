@@ -39,6 +39,10 @@ GO_OVERRIDES = {
         "patches": ["//.bazel/patches:com_github_ava_labs_libevm.patch"],
         "gazelle_directives": ["gazelle:exclude crypto/secp256k1/**"],
     },
+    "go.etcd.io/etcd/api/v3": {
+        # Use checked-in gogo-generated Go files; proto imports use the etcd monorepo layout.
+        "gazelle_directives": ["gazelle:proto disable_global"],
+    },
 }
 
 [go_deps.module_override(
@@ -69,6 +73,7 @@ use_repo(
     "com_github_ava_labs_simplex",
     "com_github_btcsuite_btcd_btcutil",
     "com_github_cespare_xxhash_v2",
+    "com_github_chaintable_pipeline",
     "com_github_cockroachdb_pebble",
     "com_github_compose_spec_compose_go",
     "com_github_datadog_zstd",

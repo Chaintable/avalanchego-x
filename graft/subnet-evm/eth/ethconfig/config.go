@@ -30,6 +30,7 @@ package ethconfig
 import (
 	"time"
 
+	"github.com/Chaintable/pipeline/tracer"
 	"github.com/ava-labs/avalanchego/graft/subnet-evm/core"
 	"github.com/ava-labs/avalanchego/graft/subnet-evm/core/txpool/blobpool"
 	"github.com/ava-labs/avalanchego/graft/subnet-evm/core/txpool/legacypool"
@@ -179,4 +180,6 @@ type Config struct {
 	// This is useful for validators that don't need to index transactions.
 	// TransactionHistory can be still used to control unindexing old transactions.
 	SkipTxIndexing bool
+
+	VMTraceCfg *tracer.PipelineTracerConfig
 }

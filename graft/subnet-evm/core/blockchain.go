@@ -35,11 +35,16 @@ import (
 	"io"
 	"math/big"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Chaintable/pipeline/leader"
+	"github.com/Chaintable/pipeline/tracer"
+	ptypes "github.com/Chaintable/pipeline/types"
+	"github.com/Chaintable/pipeline/util"
 	"github.com/ava-labs/avalanchego/database"
 	"github.com/ava-labs/avalanchego/graft/evm/core/state/snapshot"
 	"github.com/ava-labs/avalanchego/graft/evm/firewood"
@@ -48,6 +53,7 @@ import (
 	"github.com/ava-labs/avalanchego/graft/subnet-evm/commontype"
 	"github.com/ava-labs/avalanchego/graft/subnet-evm/consensus"
 	"github.com/ava-labs/avalanchego/graft/subnet-evm/core/extstate"
+	"github.com/ava-labs/avalanchego/graft/subnet-evm/core/tracing"
 	"github.com/ava-labs/avalanchego/graft/subnet-evm/internal/version"
 	"github.com/ava-labs/avalanchego/graft/subnet-evm/params"
 	"github.com/ava-labs/avalanchego/graft/subnet-evm/plugin/evm/customtypes"
@@ -116,6 +122,7 @@ var (
 	lastAcceptedBlockBaseFeeGauge = metrics.NewRegisteredGauge("chain/block/fee/basefee", nil)
 	blockTotalFeesGauge           = metrics.NewRegisteredGauge("chain/block/fee/total", nil)
 	acceptedBlockGasUsedCounter   = metrics.GetOrRegisterCounter("chain/block/gas/used/accepted", nil)
+	headBlockGauge                = metrics.GetOrRegisterGauge("chain/head/block", nil)
 	badBlockCounter               = metrics.GetOrRegisterCounter("chain/block/bad/count", nil)
 
 	txUnindexTimer      = metrics.GetOrRegisterCounter("chain/txs/unindex", nil)
@@ -397,6 +404,8 @@ type BlockChain struct {
 
 	// [txIndexTailLock] is used to synchronize the updating of the tx index tail.
 	txIndexTailLock sync.Mutex
+
+	hooks *tracing.Hooks
 }
 
 // NewBlockChain returns a fully initialised block chain using information
@@ -468,6 +477,14 @@ func NewBlockChain(
 	// Create the state manager
 	bc.stateManager = NewTrieWriter(bc.triedb, cacheConfig)
 
+	if pipelineTracer, ok := vmConfig.Tracer.(*tracer.PipelineTracer); ok && pipelineTracer != nil {
+		bc.hooks = tracing.BuildHooks(pipelineTracer)
+	}
+
+	if bc.hooks != nil && bc.hooks.OnBlockchainInit != nil {
+		bc.hooks.OnBlockchainInit(chainConfig)
+	}
+
 	// Re-generate current block state if it is missing
 	if err := bc.loadLastState(lastAcceptedHash); err != nil {
 		return nil, err
@@ -522,6 +539,12 @@ func NewBlockChain(
 	// Start tx indexer if it's enabled.
 	if bc.cacheConfig.TransactionHistory != 0 {
 		bc.txIndexer = newTxIndexer(bc.cacheConfig.TransactionHistory, bc)
+	}
+
+	if bc.hooks != nil && bc.hooks.OnGenesisBlock != nil {
+		if block := bc.CurrentBlock(); block.Number.Uint64() == 0 {
+			bc.hooks.OnGenesisBlock(bc.genesisBlock, genesis.Alloc)
+		}
 	}
 	return bc, nil
 }
@@ -1050,6 +1073,9 @@ func (bc *BlockChain) Stop() {
 		log.Error("Failed to Shutdown state manager", "err", err)
 	}
 	log.Info("State manager shut down", "t", time.Since(start))
+	if bc.hooks != nil && bc.hooks.OnClose != nil {
+		bc.hooks.OnClose()
+	}
 	// Close the trie database, release all the held resources as the last step.
 	if err := bc.triedb.Close(); err != nil {
 		log.Error("Failed to close trie database", "err", err)
@@ -1156,6 +1182,7 @@ func (bc *BlockChain) Accept(block *types.Block) error {
 	bc.addAcceptorQueue(block)
 	acceptedBlockGasUsedCounter.Inc(int64(block.GasUsed()))
 	acceptedTxsCounter.Inc(int64(len(block.Transactions())))
+	headBlockGauge.Update(int64(block.NumberU64()))
 	if baseFee := block.BaseFee(); baseFee != nil {
 		lastAcceptedBlockBaseFeeGauge.Update(baseFee.Int64())
 	}
@@ -1277,6 +1304,56 @@ func (bc *BlockChain) writeBlockAndSetHead(block *types.Block, parentRoot common
 	// setPreference is called. Otherwise, we consider it a side chain block.
 	if bc.newTip(block) {
 		bc.writeCanonicalBlockWithLogs(block, logs)
+		// A backup still produces objects, but only the leader publishes notifications.
+		if bc.hooks == nil || tracer.NodeXPusher == nil || leader.GlobalManager == nil || !leader.GlobalManager.IsLeader() {
+			return nil
+		}
+		leader.GlobalManager.RLock()
+		lastPushBlock := tracer.NodeXPusher.LastPushedBlock()
+		leader.GlobalManager.RUnlock()
+		if lastPushBlock == nil {
+			log.Crit("Last pushed block unavailable; refusing to skip Kafka notification", "blockNumber", block.NumberU64())
+		}
+
+		// On a rewind, wait until the new branch reaches the last published height.
+		if lastPushBlock.BlockNumber <= block.NumberU64() {
+			_, dropBlocks, newBlocks, err := bc.getCommonAncestor(*lastPushBlock, ptypes.BlockContext{
+				BlockNumber: block.NumberU64(),
+				Hash:        block.Hash(),
+				ParentHash:  block.ParentHash(),
+				Timestamp:   block.Time(),
+			})
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					// Shutdown interrupted the ancestry retry after the block was written.
+					return nil
+				}
+				log.Crit("Failed to build pipeline block change notification",
+					"lastHash", lastPushBlock.Hash, "lastNumber", lastPushBlock.BlockNumber,
+					"hash", block.Hash(), "number", block.NumberU64(), "err", err)
+			}
+			var blockChange *ptypes.BlockChangeNotification
+			if len(dropBlocks) > 0 {
+				blockChange = &ptypes.BlockChangeNotification{
+					ChangeType: 2,
+					NewBlocks:  newBlocks,
+					DropBlocks: dropBlocks,
+				}
+			} else if len(newBlocks) > 0 {
+				blockChange = &ptypes.BlockChangeNotification{
+					ChangeType: 1,
+					NewBlocks:  newBlocks,
+				}
+			}
+
+			if blockChange != nil {
+				err := tracer.NodeXPusher.PushBlockChangeNotification(blockChange)
+				if err != nil {
+					log.Error("SetCanonical PushBlockChangeNotification error", "err", err)
+				}
+				log.Info("NodeXPusher PushBlockChangeNotification", "blockChange", blockChange)
+			}
+		}
 	} else {
 		bc.chainSideFeed.Send(ChainSideEvent{Block: block})
 	}
@@ -1447,7 +1524,13 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 
 	// Process block using the parent state as reference point
 	pstart := time.Now()
+	if bc.hooks != nil && bc.hooks.OnBlockStart != nil {
+		bc.hooks.OnBlockStart(block)
+	}
 	receipts, logs, usedGas, err := bc.processor.Process(block, parent, statedb, bc.vmConfig)
+	if bc.hooks != nil && bc.hooks.OnBlockEnd != nil {
+		bc.hooks.OnBlockEnd(err)
+	}
 	if serr := statedb.Error(); serr != nil {
 		log.Error("statedb error encountered", "err", serr, "number", block.Number(), "hash", block.Hash())
 	}
@@ -1808,8 +1891,14 @@ func (bc *BlockChain) reprocessBlock(parent *types.Block, current *types.Block) 
 	statedb.StartPrefetcher("chain", prefetch.WithConcurrentWorkers(bc.cacheConfig.TriePrefetcherParallelism))
 	defer statedb.StopPrefetcher()
 
-	// Process previously stored block
-	receipts, _, usedGas, err := bc.processor.Process(current, parent.Header(), statedb, vm.Config{})
+	if bc.hooks != nil && bc.hooks.OnBlockStart != nil {
+		bc.hooks.OnBlockStart(current)
+	}
+	// Process previously stored block with the same writer hooks as live blocks.
+	receipts, _, usedGas, err := bc.processor.Process(current, parent.Header(), statedb, bc.vmConfig)
+	if bc.hooks != nil && bc.hooks.OnBlockEnd != nil {
+		bc.hooks.OnBlockEnd(err)
+	}
 	if err != nil {
 		return common.Hash{}, fmt.Errorf("failed to re-process block (%s: %d): %v", current.Hash().Hex(), current.NumberU64(), err)
 	}
@@ -1839,6 +1928,11 @@ func (bc *BlockChain) commitWithSnap(
 	)
 	if err != nil {
 		return common.Hash{}, err
+	}
+	// libevm only calls OnCommit for changed roots. Empty-state blocks still
+	// need headers, blockfiles and validation objects, including on backups.
+	if root == parentRoot && bc.hooks != nil && bc.hooks.OnCommit != nil {
+		bc.hooks.OnCommit(parentRoot, root, nil, nil, nil, nil, nil, nil)
 	}
 	// Upstream does not perform a snapshot update if the root is the same as the
 	// parent root, however here the snapshots are based on the block hash, so
@@ -2305,4 +2399,101 @@ func (bc *BlockChain) repairTxIndexTail(newTail uint64) error {
 		rawdb.WriteTxIndexTail(bc.db, newTail)
 	}
 	return nil
+}
+
+// getBlockContextByHash reads local headers first, then the pipeline's S3 header.
+// The S3 header omits Subnet-EVM fields, so its recorded hash must be used rather
+// than trying to reconstruct and hash a native header.
+func (bc *BlockChain) getBlockContextByHash(blockHash common.Hash) (ptypes.BlockContext, error) {
+	if header := bc.GetHeaderByHash(blockHash); header != nil {
+		return ptypes.BlockContext{
+			BlockNumber: header.Number.Uint64(),
+			Hash:        header.Hash(),
+			ParentHash:  header.ParentHash,
+			Timestamp:   header.Time,
+		}, nil
+	}
+	pusher := tracer.NodeXPusher
+	if pusher == nil || pusher.Uploader == nil {
+		return ptypes.BlockContext{}, fmt.Errorf("pipeline header %s unavailable: no S3 client", blockHash)
+	}
+	prefix := tracer.BizChainID
+	if tracer.Version != "" {
+		prefix += "/" + tracer.Version
+	}
+	key := fmt.Sprintf("%s/%s/block", prefix, blockHash.Hex())
+	var header ptypes.Header
+	if err := util.DownloadFileFromS3Json(pusher.Uploader, pusher.Bucket, key, &header); err != nil {
+		return ptypes.BlockContext{}, fmt.Errorf("read pipeline header s3://%s/%s: %w", pusher.Bucket, key, err)
+	}
+	if header.Number == nil || !header.Number.ToInt().IsUint64() || header.Hash != blockHash {
+		return ptypes.BlockContext{}, fmt.Errorf("invalid pipeline header s3://%s/%s: hash %s, number %v",
+			pusher.Bucket, key, header.Hash, header.Number)
+	}
+	return ptypes.BlockContext{
+		BlockNumber: header.Number.ToInt().Uint64(),
+		Hash:        header.Hash,
+		ParentHash:  header.ParentHash,
+		Timestamp:   uint64(header.Timestamp),
+	}, nil
+}
+
+// getCommonAncestor returns the common ancestor and both paths in ascending height
+// order. The caller waits until blockb is at least as high as blocka.
+func (bc *BlockChain) getCommonAncestor(blocka ptypes.BlockContext, blockb ptypes.BlockContext) (ptypes.BlockContext, []ptypes.BlockContext, []ptypes.BlockContext, error) {
+	var (
+		chainA, chainB []ptypes.BlockContext
+	)
+	if blockb.BlockNumber > 0 && blocka.BlockNumber == blockb.BlockNumber-1 && blockb.ParentHash == blocka.Hash {
+		return blocka, chainA, []ptypes.BlockContext{blockb}, nil
+	}
+	parent := func(child ptypes.BlockContext) (ptypes.BlockContext, error) {
+		if child.BlockNumber == 0 {
+			return ptypes.BlockContext{}, fmt.Errorf("no common pipeline ancestor before genesis %s", child.Hash)
+		}
+		// Retry this parent in place. Advancing to another block on failure would
+		// grow the unpublished interval and repeatedly walk its entire ancestry.
+		for {
+			p, err := bc.getBlockContextByHash(child.ParentHash)
+			if err == nil && p.BlockNumber != child.BlockNumber-1 {
+				err = fmt.Errorf("invalid pipeline parent height: block %s at %d, parent %s at %d",
+					child.Hash, child.BlockNumber, p.Hash, p.BlockNumber)
+			}
+			if err == nil {
+				return p, nil
+			}
+			log.Warn("Failed to read pipeline ancestor; retrying in 1 second",
+				"hash", child.ParentHash, "number", child.BlockNumber-1, "err", err)
+			select {
+			case <-bc.quit:
+				return ptypes.BlockContext{}, context.Canceled
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	var err error
+	for blockb.BlockNumber > blocka.BlockNumber {
+		chainB = append(chainB, blockb)
+		if blockb, err = parent(blockb); err != nil {
+			return ptypes.BlockContext{}, nil, nil, err
+		}
+	}
+	for blocka.Hash != blockb.Hash {
+		chainA = append(chainA, blocka)
+		if blocka, err = parent(blocka); err != nil {
+			return ptypes.BlockContext{}, nil, nil, err
+		}
+
+		chainB = append(chainB, blockb)
+		if blockb, err = parent(blockb); err != nil {
+			return ptypes.BlockContext{}, nil, nil, err
+		}
+	}
+	// now blocka == blockb == ancestor
+
+	// reverse chainA
+	slices.Reverse(chainA)
+	// reverse chainB
+	slices.Reverse(chainB)
+	return blocka, chainA, chainB, nil
 }
