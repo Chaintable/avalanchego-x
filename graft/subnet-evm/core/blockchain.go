@@ -1384,6 +1384,9 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, parentRoot common.
 	// If node is running in path mode, skip explicit gc operation
 	// which is unnecessary in this mode.
 	if bc.triedb.Scheme() == rawdb.PathScheme {
+		if bc.hooks != nil && bc.hooks.OnBlockEnd != nil {
+			bc.hooks.OnBlockEnd(nil)
+		}
 		return nil
 	}
 
@@ -1400,6 +1403,9 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, parentRoot common.
 			}
 		}
 		return err
+	}
+	if bc.hooks != nil && bc.hooks.OnBlockEnd != nil {
+		bc.hooks.OnBlockEnd(nil)
 	}
 	return nil
 }
@@ -1528,9 +1534,6 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 		bc.hooks.OnBlockStart(block)
 	}
 	receipts, logs, usedGas, err := bc.processor.Process(block, parent, statedb, bc.vmConfig)
-	if bc.hooks != nil && bc.hooks.OnBlockEnd != nil {
-		bc.hooks.OnBlockEnd(err)
-	}
 	if serr := statedb.Error(); serr != nil {
 		log.Error("statedb error encountered", "err", serr, "number", block.Number(), "hash", block.Hash())
 	}
@@ -1896,9 +1899,6 @@ func (bc *BlockChain) reprocessBlock(parent *types.Block, current *types.Block) 
 	}
 	// Process previously stored block with the same writer hooks as live blocks.
 	receipts, _, usedGas, err := bc.processor.Process(current, parent.Header(), statedb, bc.vmConfig)
-	if bc.hooks != nil && bc.hooks.OnBlockEnd != nil {
-		bc.hooks.OnBlockEnd(err)
-	}
 	if err != nil {
 		return common.Hash{}, fmt.Errorf("failed to re-process block (%s: %d): %v", current.Hash().Hex(), current.NumberU64(), err)
 	}
@@ -1910,7 +1910,14 @@ func (bc *BlockChain) reprocessBlock(parent *types.Block, current *types.Block) 
 	log.Debug("Processed block", "block", current.Hash(), "number", current.NumberU64())
 
 	// Commit all cached state changes into underlying memory database.
-	return bc.commitWithSnap(current, parentRoot, statedb)
+	root, err := bc.commitWithSnap(current, parentRoot, statedb)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if bc.hooks != nil && bc.hooks.OnBlockEnd != nil {
+		bc.hooks.OnBlockEnd(nil)
+	}
+	return root, nil
 }
 
 func (bc *BlockChain) commitWithSnap(

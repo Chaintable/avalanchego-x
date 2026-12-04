@@ -32,14 +32,20 @@ func TestPipelineEmptyStateCommit(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(bc.Stop)
 	var starts, commits []uint64
+	var lifecycle []string
 	var current uint64
 	bc.hooks = &tracing.Hooks{
 		OnBlockStart: func(block *types.Block) {
+			lifecycle = append(lifecycle, "start")
 			current = block.NumberU64()
 			starts = append(starts, current)
 		},
+		OnBlockEnd: func(error) {
+			lifecycle = append(lifecycle, "end")
+		},
 		OnCommit: func(origin, root common.Hash, _ map[common.Hash]struct{}, _ map[common.Hash][]byte, _ map[common.Address][]byte, _ map[common.Hash]map[common.Hash][]byte, _ map[common.Address]map[common.Hash][]byte, _ map[common.Hash][]byte) {
 			require.Equal(t, origin, root)
+			lifecycle = append(lifecycle, "commit")
 			commits = append(commits, current)
 		},
 	}
@@ -47,10 +53,12 @@ func TestPipelineEmptyStateCommit(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []uint64{1, 2}, starts)
 	require.Equal(t, starts, commits)
+	require.Equal(t, []string{"start", "commit", "end", "start", "commit", "end"}, lifecycle)
 	_, err = bc.reprocessBlock(bc.Genesis(), blocks[0])
 	require.NoError(t, err)
 	require.Equal(t, []uint64{1, 2, 1}, starts)
 	require.Equal(t, starts, commits)
+	require.Equal(t, []string{"start", "commit", "end", "start", "commit", "end", "start", "commit", "end"}, lifecycle)
 }
 
 // Invalid consensus transactions return their original error; they have no
