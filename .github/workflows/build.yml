@@ -15,6 +15,7 @@ concurrency:
 
 env:
   AWS_REGION: us-east-1
+  AWS_ROLE_ARN: arn:aws:iam::294354037686:role/chaintable-avalanchego-x-avax-ecr-public-push
   # REGISTRY is the bare registry alias and IMAGE is the full ECR Public
   # repository name (namespace included), so the push target and the
   # create-repository call below agree.
@@ -56,12 +57,14 @@ jobs:
           echo "GO_VERSION=$(awk '/^go / {print $2; exit}' go.mod)" >> $GITHUB_ENV
 
       - name: Configure AWS Credentials
+        if: github.ref == 'refs/heads/main'
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
+        if: github.ref == 'refs/heads/main'
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
         with:
@@ -70,6 +73,7 @@ jobs:
       # ECR Public does not create repositories on push. Idempotent: the other
       # matrix job (and every later run) just hits RepositoryAlreadyExists.
       - name: Ensure ECR repository exists
+        if: github.ref == 'refs/heads/main'
         continue-on-error: true
         run: |
           aws ecr-public create-repository \
@@ -85,7 +89,7 @@ jobs:
         with:
           file: ${{ env.DOCKERFILE }}
           context: .
-          push: true
+          push: ${{ github.ref == 'refs/heads/main' }}
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ matrix.arch }}-${{ env.IMAGE_TAG }}
           # No ACCESS_TOKEN: Chaintable/libevm and Chaintable/pipeline are
           # public, so `go mod download` fetches them unauthenticated. The
@@ -97,6 +101,7 @@ jobs:
           provenance: false
 
   merge-docker-manifest:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu2404-linux-x86-64-16c
     needs: build-artifacts
     permissions:
@@ -121,7 +126,7 @@ jobs:
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
