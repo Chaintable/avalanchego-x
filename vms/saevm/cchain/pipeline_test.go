@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/Chaintable/pipeline/leader"
 	"github.com/Chaintable/pipeline/processor"
 	"github.com/Chaintable/pipeline/tracer"
 	"github.com/ava-labs/libevm/common"
@@ -25,7 +26,7 @@ import (
 // Only fields that don't require S3 or Kafka are used.
 func withPusher(t *testing.T, last *ptypes.BlockContext, isBackup bool) {
 	t.Helper()
-	p := &processor.PushProcessor{IsBackup: isBackup}
+	p := &processor.PushProcessor{}
 	if last != nil {
 		p.LastBlockNotice = &ptypes.BlockChangeNotification{
 			ChangeType: 1,
@@ -33,8 +34,10 @@ func withPusher(t *testing.T, last *ptypes.BlockContext, isBackup bool) {
 		}
 	}
 	prev := tracer.NodeXPusher
+	prevManager := leader.GlobalManager
 	tracer.NodeXPusher = p
-	t.Cleanup(func() { tracer.NodeXPusher = prev })
+	leader.GlobalManager = &leader.Manager{ManualMode: true, IsManualBackup: isBackup}
+	t.Cleanup(func() { tracer.NodeXPusher = prev; leader.GlobalManager = prevManager })
 }
 
 // testChain writes a canonical chain of headers, and a fork of it, to a
@@ -220,7 +223,8 @@ func TestPipelineTracerExportsExecutedHeader(t *testing.T) {
 	block := types.NewBlockWithHeader(hdr)
 	t.Cleanup(func() { tracer.BlockCtx = nil })
 
-	inner, err := tracer.NewPipelineTracer(tracer.PipelineTracerConfig{})
+	isBackup := true
+	inner, err := tracer.NewPipelineTracer(tracer.PipelineTracerConfig{IsBackup: &isBackup})
 	require.NoError(t, err)
 	pt := &pipelineTracer{PipelineTracer: inner}
 
@@ -234,4 +238,13 @@ func TestPipelineTracerExportsExecutedHeader(t *testing.T) {
 	assert.Equal(t, int64(7), ctx.BlockHeader.BaseFeePerGas.ToInt().Int64(), "header base fee")
 	assert.Equal(t, int64(7), ctx.BlockFile.Block.BaseFeePerGas.Int64(), "block file base fee")
 	assert.Equal(t, int64(1000), hdr.BaseFee.Int64(), "original header MUST NOT be modified")
+}
+
+func TestPipelineTracerWithoutLeaderManager(t *testing.T) {
+	withPusher(t, nil, false)
+	leader.GlobalManager = nil
+	tracer := &pipelineTracer{}
+	change, err := tracer.blockChange(types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1)}))
+	require.NoError(t, err)
+	require.Nil(t, change)
 }

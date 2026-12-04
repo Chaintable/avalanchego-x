@@ -43,6 +43,7 @@ import (
 
 	ptypes "github.com/Chaintable/pipeline/types"
 
+	"github.com/Chaintable/pipeline/leader"
 	"github.com/Chaintable/pipeline/tracer"
 	"github.com/Chaintable/pipeline/util"
 	"github.com/ava-labs/avalanchego/database"
@@ -1300,7 +1301,7 @@ func (bc *BlockChain) writeBlockAndSetHead(block *types.Block, parentRoot common
 		// Only attempt to publish a block change notification once the pusher
 		// has a known last-pushed block (otherwise we have no ancestor to diff
 		// against, e.g. during early bootstrap before Kafka has any notices).
-		if tracer.NodeXPusher != nil && !tracer.NodeXPusher.IsBackup && lastPushBlock != nil && lastPushBlock.BlockNumber <= block.NumberU64() {
+		if tracer.NodeXPusher != nil && leader.GlobalManager != nil && leader.GlobalManager.IsLeader() && lastPushBlock != nil && lastPushBlock.BlockNumber <= block.NumberU64() {
 			_, dropBlocks, newBlocks := bc.getCommonAncestor(*lastPushBlock, ptypes.BlockContext{
 				BlockNumber: block.NumberU64(),
 				Hash:        block.Hash(),

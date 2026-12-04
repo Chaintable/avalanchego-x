@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"slices"
 
+	"github.com/Chaintable/pipeline/leader"
 	"github.com/Chaintable/pipeline/tracer"
 	"github.com/Chaintable/pipeline/util"
 	"github.com/ava-labs/libevm/common"
@@ -100,7 +101,7 @@ func newPipelineTracer(
 		last = *b
 	}
 	snowCtx.Log.Info("pipeline tracer enabled",
-		zap.Bool("backup", cfg.IsBackup),
+		zap.Any("backup", cfg.IsBackup),
 		zap.String("topic", cfg.Topic),
 		zap.Any("lastPushed", last),
 	)
@@ -188,7 +189,7 @@ func (t *pipelineTracer) OnBlockEnd(b *types.Block, parentRoot, root common.Hash
 // coreth pushed preferred blocks before acceptance, so the last pushed block
 // MAY be on a different branch.
 func (t *pipelineTracer) blockChange(b *types.Block) (*ptypes.BlockChangeNotification, error) {
-	if tracer.NodeXPusher == nil || tracer.NodeXPusher.IsBackup {
+	if tracer.NodeXPusher == nil || leader.GlobalManager == nil || !leader.GlobalManager.IsLeader() {
 		return nil, nil
 	}
 	last := t.lastPushed()

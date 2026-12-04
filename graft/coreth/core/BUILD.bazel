@@ -38,6 +38,7 @@ go_library(
     ],
     importpath = "github.com/ava-labs/avalanchego/graft/coreth/core",
     deps = [
+        "@com_github_chaintable_pipeline//leader",
         "//database",
         "//graft/coreth/consensus",
         "//graft/coreth/core/extstate",

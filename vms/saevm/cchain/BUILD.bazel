@@ -38,6 +38,7 @@ go_library(
     ],
     importpath = "github.com/ava-labs/avalanchego/vms/saevm/cchain",
     deps = [
+        "@com_github_chaintable_pipeline//leader",
         "//api",
         "//api/metrics",
         "//cache/lru",

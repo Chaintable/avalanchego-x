@@ -38,6 +38,7 @@ jobs:
       - name: Check metrics and Pipeline hooks
         run: |
           go test ./vms/evm/metrics/prometheus ./vms/rpcchainvm/runtime/subprocess
+          go test ./vms/saevm/cchain -run '^TestPipelineTracer' -count=1
           cd graft/subnet-evm
           go test ./core -run '^TestPipeline(ReplaySyntheticChainFromGenesis|EmptyStateCommit|InvalidTransaction)$' -count=1
       - uses: docker/setup-buildx-action@v3
