@@ -1,0 +1,99 @@
+name: Build Apertum writer
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified image to company ECR Public
+        type: boolean
+        default: false
+        required: true
+
+concurrency:
+  group: apertum-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  IMAGE: public.ecr.aws/b2h7a5c4/chaintable/apertum-writer
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set artifact identity
+        run: |
+          echo "GO_VERSION=$(awk '/^go / {print $2; exit}' go.mod)" >> "$GITHUB_ENV"
+          echo "IMAGE_TAG=amd64-$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check metrics and Pipeline hooks
+        run: |
+          go test ./vms/evm/metrics/prometheus ./vms/rpcchainvm/runtime/subprocess
+          cd graft/subnet-evm
+          go test ./core -run '^TestPipeline(ReplaySyntheticChainFromGenesis|EmptyStateCommit|InvalidTransaction)$' -count=1
+      - uses: docker/setup-buildx-action@v3
+      - name: Build complete writer
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.apertum
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
+          build-args: |
+            GO_VERSION=${{ env.GO_VERSION }}
+            VCS_REF=${{ github.sha }}
+          cache-from: type=gha,scope=apertum-amd64
+          cache-to: type=gha,mode=max,scope=apertum-amd64
+          provenance: false
+      - name: Smoke check artifacts without starting a node
+        run: |
+          image="$IMAGE:$IMAGE_TAG"
+          docker run --rm --network none "$image" --version | tee host-version.txt
+          docker run --rm --network none --entrypoint /avalanchego/build/plugins/VpZ47y5KN9XLDsaBQWEemUCse5UyBSa5kKuN5pALtzoETEena "$image" --version | tee plugin-version.txt
+          grep -F 'avalanchego/1.15.0' host-version.txt
+          grep -F 'Subnet-EVM/v1.15.0' plugin-version.txt
+          grep -F 'rpcchainvm=46' plugin-version.txt
+          docker run --rm --network none --entrypoint /bin/sh "$image" -ec 'test -s /etc/ssl/certs/ca-certificates.crt; sha256sum /avalanchego/build/avalanchego /avalanchego/build/plugins/VpZ47y5KN9XLDsaBQWEemUCse5UyBSa5kKuN5pALtzoETEena' | tee binary-sha256.txt
+      - name: Configure AWS publishing role
+        if: ${{ inputs.publish }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Login to ECR Public
+        if: ${{ inputs.publish }}
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry-type: public
+      - name: Publish verified image
+        if: ${{ inputs.publish }}
+        run: |
+          # SRE must provision chaintable/apertum-writer and authorize this role.
+          docker push "$IMAGE:$IMAGE_TAG"
+          docker buildx imagetools inspect "$IMAGE:$IMAGE_TAG" | tee image-manifest.txt
+          {
+            echo "Source: $GITHUB_SHA"
+            echo "Image: $IMAGE:$IMAGE_TAG"
+            echo '```'
+            cat image-manifest.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apertum-build-metadata
+          path: |
+            host-version.txt
+            plugin-version.txt
+            binary-sha256.txt
+            image-manifest.txt

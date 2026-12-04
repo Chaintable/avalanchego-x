@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1
+ARG GO_VERSION=1.25.10
+FROM golang:${GO_VERSION}-bookworm AS builder
+WORKDIR /build
+COPY . .
+ARG VCS_REF
+# Both artifacts must come from the same clean checkout. CI supplies its full SHA.
+RUN test -n "$VCS_REF" && \
+    AVALANCHEGO_COMMIT="$VCS_REF" ./scripts/build.sh && \
+    AVALANCHEGO_COMMIT="$VCS_REF" ./graft/subnet-evm/scripts/build.sh /build/apertum-subnet-evm
+
+FROM debian:12-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+ARG VCS_REF
+LABEL org.opencontainers.image.revision=$VCS_REF
+WORKDIR /avalanchego/build
+COPY --from=builder /build/build/avalanchego ./avalanchego
+COPY --from=builder /build/apertum-subnet-evm ./plugins/VpZ47y5KN9XLDsaBQWEemUCse5UyBSa5kKuN5pALtzoETEena
+ENV AVAGO_PLUGIN_DIR=/avalanchego/build/plugins
+ENTRYPOINT ["/avalanchego/build/avalanchego"]

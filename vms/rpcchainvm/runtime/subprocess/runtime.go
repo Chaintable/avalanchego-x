@@ -74,12 +74,7 @@ func Bootstrap(
 
 	serverAddr := listener.Addr()
 	cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", runtime.EngineAddressKey, serverAddr.String()))
-	// pass golang debug env to subprocess
-	for _, env := range os.Environ() {
-		if strings.HasPrefix(env, "GRPC_") || strings.HasPrefix(env, "GODEBUG") {
-			cmd.Env = append(cmd.Env, env)
-		}
-	}
+	cmd.Env = append(cmd.Env, pluginEnvironment(os.Environ())...)
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -149,4 +144,16 @@ func Bootstrap(
 		Addr: intitializer.vmAddr,
 	}
 	return status, stopper, nil
+}
+
+// pluginEnvironment preserves the restricted subprocess environment while allowing
+// VM plugins to discover AWS credentials, region and shared identity token files.
+func pluginEnvironment(environ []string) []string {
+	var env []string
+	for _, value := range environ {
+		if strings.HasPrefix(value, "GRPC_") || strings.HasPrefix(value, "GODEBUG") || strings.HasPrefix(value, "AWS_") {
+			env = append(env, value)
+		}
+	}
+	return env
 }

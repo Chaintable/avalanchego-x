@@ -176,3 +176,27 @@ func registerNilMetrics(t *testing.T, register func(t *testing.T, name string, c
 	register(t, "nil/sample", metrics.NewUniformSample(1028))
 	register(t, "nil/timer", metrics.NewTimer())
 }
+
+func TestGathererGaugeInfoLabels(t *testing.T) {
+	metricstest.WithMetrics(t)
+	registry := metrics.NewRegistry()
+	info := metrics.NewGaugeInfo()
+	info.Update(metrics.GaugeInfoValue{"role": "writer", "chain_id": "2786"})
+	require.NoError(t, registry.Register("pipeline/node_info", info))
+	gatherer := NewGatherer(registry)
+	expected := `# HELP pipeline_node_info
+# TYPE pipeline_node_info gauge
+pipeline_node_info{chain_id="2786",role="writer"} 1
+`
+	require.NoError(t, testutil.GatherAndCompare(gatherer, strings.NewReader(expected)))
+	families, err := gatherer.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	labels := families[0].Metric[0].Label
+	require.Equal(t, "chain_id", labels[0].GetName())
+	require.Equal(t, "role", labels[1].GetName())
+	// Role changes must replace labels rather than preserving stale leader state.
+	info.Update(metrics.GaugeInfoValue{"role": "backup", "chain_id": "2786"})
+	expected = strings.ReplaceAll(expected, `role="writer"`, `role="backup"`)
+	require.NoError(t, testutil.GatherAndCompare(gatherer, strings.NewReader(expected)))
+}

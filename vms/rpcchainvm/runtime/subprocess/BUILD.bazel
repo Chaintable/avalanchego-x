@@ -1,4 +1,5 @@
 load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("//.bazel:defs.bzl", "go_test")
 
 go_library(
     name = "subprocess",
@@ -28,4 +29,10 @@ go_library(
         ],
         "//conditions:default": [],
     }),
+)
+
+go_test(
+    name = "subprocess_test",
+    srcs = ["runtime_test.go"],
+    embed = [":subprocess"],
 )
