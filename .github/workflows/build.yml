@@ -67,18 +67,18 @@ jobs:
           grep -F 'rpcchainvm=46' plugin-version.txt
           docker run --rm --network none --entrypoint /bin/sh "$image" -ec 'test -s /etc/ssl/certs/ca-certificates.crt; sha256sum /avalanchego/build/avalanchego /avalanchego/build/plugins/VpZ47y5KN9XLDsaBQWEemUCse5UyBSa5kKuN5pALtzoETEena' | tee binary-sha256.txt
       - name: Configure AWS publishing role
-        if: ${{ inputs.publish }}
+        if: ${{ inputs.publish && github.ref == 'refs/heads/apertum' }}
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: arn:aws:iam::294354037686:role/chaintable-avalanchego-x-ecr-public-push
+          aws-region: us-east-1
       - name: Login to ECR Public
-        if: ${{ inputs.publish }}
+        if: ${{ inputs.publish && github.ref == 'refs/heads/apertum' }}
         uses: aws-actions/amazon-ecr-login@v2
         with:
           registry-type: public
       - name: Publish verified image
-        if: ${{ inputs.publish }}
+        if: ${{ inputs.publish && github.ref == 'refs/heads/apertum' }}
         run: |
           # SRE must provision chaintable/apertum-writer and authorize this role.
           docker push "$IMAGE:$IMAGE_TAG"
