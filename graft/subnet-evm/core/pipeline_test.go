@@ -1,9 +1,12 @@
 package core
 
 import (
+	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,12 +23,75 @@ import (
 	"github.com/ava-labs/avalanchego/graft/subnet-evm/params"
 	_ "github.com/ava-labs/avalanchego/graft/subnet-evm/precompile/registry"
 	"github.com/ava-labs/libevm/common"
+	"github.com/ava-labs/libevm/common/hexutil"
 	"github.com/ava-labs/libevm/core/rawdb"
 	"github.com/ava-labs/libevm/core/types"
 	"github.com/ava-labs/libevm/core/vm"
 	"github.com/ava-labs/libevm/crypto"
+	"github.com/segmentio/kafka-go"
+	kafkaprotocol "github.com/segmentio/kafka-go/protocol"
+	kafkameta "github.com/segmentio/kafka-go/protocol/metadata"
+	kafkaproduce "github.com/segmentio/kafka-go/protocol/produce"
 	"github.com/stretchr/testify/require"
 )
+
+type pipelineTestKafkaTransport struct {
+	topic    string
+	messages []kafka.Message
+}
+
+func (transport *pipelineTestKafkaTransport) RoundTrip(_ context.Context, _ net.Addr, request kafka.Request) (kafka.Response, error) {
+	switch request := request.(type) {
+	case *kafkameta.Request:
+		topicNames := request.TopicNames
+		if len(topicNames) == 0 {
+			topicNames = []string{transport.topic}
+		}
+		topics := make([]kafkameta.ResponseTopic, 0, len(topicNames))
+		for _, topic := range topicNames {
+			topics = append(topics, kafkameta.ResponseTopic{
+				Name: topic,
+				Partitions: []kafkameta.ResponsePartition{{
+					PartitionIndex: 0, LeaderID: 1, ReplicaNodes: []int32{1}, IsrNodes: []int32{1},
+				}},
+			})
+		}
+		return &kafkameta.Response{
+			Brokers: []kafkameta.ResponseBroker{{NodeID: 1, Host: "127.0.0.1", Port: 9092}},
+			Topics:  topics,
+		}, nil
+	case *kafkaproduce.Request:
+		topics := make([]kafkaproduce.ResponseTopic, 0, len(request.Topics))
+		for _, topic := range request.Topics {
+			if topic.Topic != transport.topic {
+				return nil, fmt.Errorf("unexpected Kafka topic %q, want %q", topic.Topic, transport.topic)
+			}
+			partitions := make([]kafkaproduce.ResponsePartition, 0, len(topic.Partitions))
+			for _, partition := range topic.Partitions {
+				record, err := partition.RecordSet.Records.ReadRecord()
+				if err != nil {
+					return nil, err
+				}
+				key, err := kafkaprotocol.ReadAll(record.Key)
+				if err != nil {
+					return nil, err
+				}
+				value, err := kafkaprotocol.ReadAll(record.Value)
+				if err != nil {
+					return nil, err
+				}
+				transport.messages = append(transport.messages, kafka.Message{
+					Topic: topic.Topic, Key: key, Value: value,
+				})
+				partitions = append(partitions, kafkaproduce.ResponsePartition{Partition: partition.Partition})
+			}
+			topics = append(topics, kafkaproduce.ResponseTopic{Topic: topic.Topic, Partitions: partitions})
+		}
+		return &kafkaproduce.Response{Topics: topics}, nil
+	default:
+		return nil, fmt.Errorf("unexpected Kafka request type %T", request)
+	}
+}
 
 // Replay a synthetic chain from genesis and capture the actual Pipeline output
 // files locally, without connecting to Kafka or S3.
@@ -315,7 +381,7 @@ func TestPipelineExportApertumGenesisFixture(t *testing.T) {
 		tracer.NodeXPusher, tracer.ChainTableBucketPusher = oldNode, oldChain
 		tracer.BizChainID, tracer.Version, leader.GlobalManager = oldChainID, oldVersion, oldLeader
 	})
-	leader.GlobalManager = &leader.Manager{ManualMode: true, IsManualBackup: true}
+	leader.GlobalManager = &leader.Manager{ManualMode: true}
 	tracer.BizChainID, tracer.Version = "2786", "c35ce4a5"
 	pushers := []*processor.PushProcessor{}
 	for _, bucket := range []string{"apertum-smoke-node-x", "apertum-smoke-chain"} {
@@ -324,10 +390,38 @@ func TestPipelineExportApertumGenesisFixture(t *testing.T) {
 		})
 	}
 	tracer.NodeXPusher, tracer.ChainTableBucketPusher = pushers[0], pushers[1]
+	kafkaTopic := "apertum-genesis-smoke"
+	kafkaTransport := &pipelineTestKafkaTransport{topic: kafkaTopic}
+	pushers[0].KafkaWriter = &kafka.Writer{
+		Addr:      kafka.TCP("127.0.0.1:9092"),
+		Topic:     kafkaTopic,
+		BatchSize: 1,
+		Transport: kafkaTransport,
+	}
+	t.Cleanup(func() {
+		if err := pushers[0].KafkaWriter.Close(); err != nil {
+			t.Errorf("close test Kafka writer: %v", err)
+		}
+	})
 	(&tracer.PipelineTracer{}).OnGenesisBlock(block, alloc)
+	require.Len(t, kafkaTransport.messages, 1)
+	require.Equal(t, kafkaTopic, kafkaTransport.messages[0].Topic)
+	require.Equal(t, "NewBlock", string(kafkaTransport.messages[0].Key))
+	var genesisNotice ptypes.BlockChangeNotification
+	require.NoError(t, pipelineutil.DecodeFromGzipJson(kafkaTransport.messages[0].Value, &genesisNotice))
+	require.Equal(t, uint64(1), genesisNotice.ChangeType)
+	require.Len(t, genesisNotice.NewBlocks, 1)
+	require.Equal(t, block.Hash(), genesisNotice.NewBlocks[0].Hash)
+	require.Equal(t, block.ParentHash(), genesisNotice.NewBlocks[0].ParentHash)
+	require.Zero(t, genesisNotice.NewBlocks[0].BlockNumber)
+	require.Equal(t, block.Time(), genesisNotice.NewBlocks[0].Timestamp)
+	require.Equal(t, genesisNotice, *pushers[0].LastBlockNotice)
 	manifest := []map[string]string{}
+	filesByKind := make(map[string]*processor.DataFile, 4)
+	bucketsByKind := make(map[string]string, 4)
 	var exportedBlockFile *ptypes.BlockFile
 	var exportedStateDiff *ptypes.BlockStorageDiff
+	var exportedValidation *ptypes.BlockValidation
 	for _, pusher := range pushers {
 		for len(pusher.S3DataCh) > 0 {
 			file := <-pusher.S3DataCh
@@ -342,14 +436,18 @@ func TestPipelineExportApertumGenesisFixture(t *testing.T) {
 				var header ptypes.Header
 				require.NoError(t, pipelineutil.DecodeFromGzipJson(file.Data, &header))
 				require.Equal(t, block.Hash(), header.Hash)
+				require.Equal(t, block.Root(), header.StateRoot)
 				require.Equal(t, uint64(0), header.Number.ToInt().Uint64())
 			case "block_file_validation":
-				var validation ptypes.BlockValidation
-				require.NoError(t, pipelineutil.DecodeFromGzipJson(file.Data, &validation))
-				require.NotZero(t, validation.ValidationHash)
+				exportedValidation = new(ptypes.BlockValidation)
+				require.NoError(t, pipelineutil.DecodeFromGzipJson(file.Data, exportedValidation))
+				require.NotZero(t, exportedValidation.ValidationHash)
 			default:
 				t.Fatalf("unexpected Pipeline output kind %q", file.Kind)
 			}
+			require.NotContains(t, filesByKind, file.Kind)
+			filesByKind[file.Kind] = file
+			bucketsByKind[file.Kind] = pusher.Bucket
 			name := pusher.Bucket + "-" + strings.ReplaceAll(file.S3key, "/", "-")
 			require.NoError(t, os.WriteFile(filepath.Join(output, name), file.Data, 0o644))
 			manifest = append(manifest, map[string]string{"bucket": pusher.Bucket, "key": file.S3key, "kind": file.Kind, "file": name})
@@ -358,42 +456,169 @@ func TestPipelineExportApertumGenesisFixture(t *testing.T) {
 	require.Len(t, manifest, 4)
 	require.NotNil(t, exportedBlockFile)
 	require.NotNil(t, exportedStateDiff)
+	require.Equal(t, block.Hash().Hex(), exportedBlockFile.Block.ID)
+	require.Zero(t, exportedBlockFile.Block.Height.Sign())
 	require.Equal(t, block.Root(), exportedStateDiff.Hash)
 	require.Equal(t, types.EmptyRootHash, exportedStateDiff.ParentHash)
 	require.Len(t, exportedStateDiff.NewAccounts, len(alloc))
+	require.Len(t, exportedStateDiff.StorageDiff, len(alloc))
+	require.Empty(t, exportedStateDiff.DeletedAccounts)
 	require.Len(t, exportedBlockFile.Txs, len(exportedBlockFile.Traces))
+	require.Equal(t, "2786/c35ce4a5/"+block.Hash().Hex()+"/block", filesByKind["block_header"].S3key)
+	require.Equal(t, "2786/c35ce4a5/"+block.Root().Hex()+"/stateDiff", filesByKind["state_diff"].S3key)
+	require.Equal(t, "2786/c35ce4a5/"+block.Hash().Hex(), filesByKind["block_file"].S3key)
+	require.Equal(t, "2786/c35ce4a5/0/"+block.Hash().Hex(), filesByKind["block_file_validation"].S3key)
+	require.Equal(t, "apertum-smoke-node-x", bucketsByKind["block_header"])
+	require.Equal(t, "apertum-smoke-node-x", bucketsByKind["state_diff"])
+	require.Equal(t, "apertum-smoke-chain", bucketsByKind["block_file"])
+	require.Equal(t, "apertum-smoke-chain", bucketsByKind["block_file_validation"])
+	require.NotNil(t, exportedBlockFile.Events)
+	require.NotNil(t, exportedBlockFile.ErrorEvents)
+	require.NotNil(t, exportedBlockFile.ErrorTraces)
+	require.Empty(t, exportedBlockFile.Events)
+	require.Empty(t, exportedBlockFile.ErrorEvents)
+	require.Empty(t, exportedBlockFile.ErrorTraces)
+	require.NotNil(t, exportedValidation)
+	require.Equal(t, exportedBlockFile.Validation(), *exportedValidation)
+
+	accountsByHash := make(map[common.Hash]ptypes.NewAccount, len(exportedStateDiff.NewAccounts))
+	for _, account := range exportedStateDiff.NewAccounts {
+		accountsByHash[account.Address] = account
+	}
+	storageByHash := make(map[common.Hash]ptypes.AccountStorageDiff, len(exportedStateDiff.StorageDiff))
+	for _, storage := range exportedStateDiff.StorageDiff {
+		storageByHash[storage.Address] = storage
+	}
+	codesByHash := make(map[common.Hash][]byte, len(exportedStateDiff.NewCodes))
+	for _, code := range exportedStateDiff.NewCodes {
+		codesByHash[code.CodeHash] = code.Code
+	}
+	for address, account := range alloc {
+		addressHash := crypto.Keccak256Hash(address[:])
+		exportedAccount, ok := accountsByHash[addressHash]
+		require.True(t, ok, "state diff missing account %s", address.Hex())
+		require.Zero(t, account.Balance.Cmp(exportedAccount.Balance.ToBig()))
+		require.Equal(t, account.Nonce, exportedAccount.Nonce)
+		require.Equal(t, crypto.Keccak256Hash(account.Code), exportedAccount.CodeHash)
+		storage, ok := storageByHash[addressHash]
+		require.True(t, ok, "state diff missing storage record for %s", address.Hex())
+		require.Len(t, storage.Values, len(account.Storage))
+		storageValues := make(map[common.Hash]*big.Int, len(storage.Values))
+		for _, value := range storage.Values {
+			storageValues[value.Index] = value.Value.ToBig()
+		}
+		for slot, value := range account.Storage {
+			slotHash := crypto.Keccak256Hash(slot[:])
+			exportedValue, ok := storageValues[slotHash]
+			require.True(t, ok, "state diff missing slot %s for %s", slot.Hex(), address.Hex())
+			require.Zero(t, new(big.Int).SetBytes(value[:]).Cmp(exportedValue))
+		}
+		if len(account.Code) > 0 {
+			require.Equal(t, account.Code, codesByHash[crypto.Keccak256Hash(account.Code)])
+		}
+	}
+	require.Len(t, accountsByHash, len(alloc))
+	require.Len(t, storageByHash, len(alloc))
 
 	// Match the document's deterministic allocation order, then put the E-address
 	// record last. Every synthetic ID must be a valid bytes32 and every trace must
 	// refer to the corresponding synthetic transaction.
+	type genesisRecord struct {
+		id      string
+		kind    uint8
+		address common.Address
+	}
 	addresses := make([]common.Address, 0, len(alloc))
 	for address := range alloc {
 		addresses = append(addresses, address)
 	}
 	sort.Slice(addresses, func(i, j int) bool { return addresses[i].Hex() < addresses[j].Hex() })
-	expectedIDs := make([]string, 0, len(exportedBlockFile.Txs))
+	expectedRecords := make([]genesisRecord, 0, len(exportedBlockFile.Txs))
+	expectedStorageContracts := make([]string, 0)
 	for _, address := range addresses {
 		account := alloc[address]
 		addressLower := strings.ToLower(address.Hex())
+		if len(account.Storage) > 0 {
+			expectedStorageContracts = append(expectedStorageContracts, addressLower)
+		}
 		if account.Balance != nil && account.Balance.Sign() > 0 {
-			expectedIDs = append(expectedIDs, fmt.Sprintf("0xgenesis01%013d%s", 0, addressLower))
+			expectedRecords = append(expectedRecords, genesisRecord{
+				id: fmt.Sprintf("0x%02x%s%s", 1, strings.Repeat("0", 22), addressLower[2:]), kind: 1, address: address,
+			})
 		}
 		if len(account.Code) > 0 {
-			expectedIDs = append(expectedIDs, fmt.Sprintf("0xgenesis02%013d%s", 0, addressLower))
+			expectedRecords = append(expectedRecords, genesisRecord{
+				id: fmt.Sprintf("0x%02x%s%s", 2, strings.Repeat("0", 22), addressLower[2:]), kind: 2, address: address,
+			})
 		}
 	}
-	expectedIDs = append(expectedIDs, fmt.Sprintf("0xgenesis03%013d%s", 0, "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"))
-	actualIDs := make([]string, 0, len(exportedBlockFile.Txs))
+	eAddress := common.HexToAddress("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+	expectedRecords = append(expectedRecords, genesisRecord{
+		id: fmt.Sprintf("0x%02x%s%s", 3, strings.Repeat("0", 22), strings.ToLower(eAddress.Hex()[2:])), kind: 3, address: eAddress,
+	})
+	require.Equal(t, expectedStorageContracts, exportedBlockFile.StorageContracts)
+	require.Len(t, exportedBlockFile.Txs, len(expectedRecords))
 	for i, tx := range exportedBlockFile.Txs {
-		actualIDs = append(actualIDs, tx.ID)
-		require.Len(t, tx.ID, 66, "transaction %d id %q must match Pipeline's synthetic genesis ID format", i, tx.ID)
-		require.True(t, strings.HasPrefix(tx.ID, "0xgenesis"), "transaction %d id %q must use Pipeline's synthetic genesis prefix", i, tx.ID)
+		record := expectedRecords[i]
+		account := alloc[record.address]
+		require.Equal(t, record.id, tx.ID, "transaction %d id", i)
+		decodedID, err := hexutil.Decode(tx.ID)
+		require.NoError(t, err, "transaction %d id must be valid hex", i)
+		require.Len(t, decodedID, 32, "transaction %d id must be bytes32", i)
 		require.Equal(t, int64(i), tx.TransactionIndex)
-		require.Equal(t, tx.ID, exportedBlockFile.Traces[i].TxID)
-		require.Equal(t, pipelineutil.ToHash([]string{tx.ID, "", "0"}), exportedBlockFile.Traces[i].ID)
+		require.Equal(t, "0x0000000000000000000000000000000000000000", tx.From)
+		require.Equal(t, strings.ToLower(record.address.Hex()), tx.To)
+		require.Zero(t, tx.Gas.Sign())
+		require.Zero(t, tx.GasPrice.Sign())
+		require.Zero(t, tx.GasUsed.Sign())
+		require.Zero(t, tx.GasFeeCap.Sign())
+		require.Zero(t, tx.GasTipCap.Sign())
+		require.Zero(t, tx.Nonce.Sign())
+		require.True(t, tx.Status)
+		trace := exportedBlockFile.Traces[i]
+		require.Equal(t, tx.ID, trace.TxID)
+		require.Equal(t, pipelineutil.ToHash([]string{tx.ID, "", "0"}), trace.ID)
+		require.Equal(t, tx.Input, trace.Input)
+		traceID, err := hex.DecodeString(trace.ID)
+		require.NoError(t, err)
+		require.Len(t, traceID, 16, "trace id is a 32-character MD5 hex string")
+		require.Equal(t, "", trace.ParentTraceID)
+		require.Equal(t, "0x0000000000000000000000000000000000000000", trace.From)
+		require.Equal(t, tx.To, trace.To)
+		require.Equal(t, tx.Value, trace.Value)
+		require.Zero(t, trace.Gas.Sign())
+		require.Zero(t, trace.GasUsed.Sign())
+		require.Zero(t, trace.PosInParentTrace)
+		require.False(t, trace.SelfStorageChange)
+		require.False(t, trace.StorageChange)
+		require.Zero(t, trace.Subtraces)
+		require.Empty(t, trace.TraceAddress)
+		switch record.kind {
+		case 1:
+			require.Equal(t, "call", trace.CallCreateType)
+			require.Equal(t, "call", trace.CallType)
+			require.Equal(t, "0x", hexutil.Encode(tx.Input))
+			require.Equal(t, account.Balance, tx.Value.ToInt())
+			require.Equal(t, tx.Value, trace.Value)
+			require.Equal(t, "0x", hexutil.Encode(trace.Output))
+		case 2:
+			require.Equal(t, "create", trace.CallCreateType)
+			require.Empty(t, trace.CallType)
+			require.Equal(t, account.Code, []byte(tx.Input))
+			require.Equal(t, account.Code, []byte(trace.Output))
+			require.Zero(t, tx.Value.ToInt().Sign())
+		case 3:
+			require.Equal(t, "create", trace.CallCreateType)
+			require.Empty(t, trace.CallType)
+			require.Equal(t, "0x", hexutil.Encode(tx.Input))
+			require.Zero(t, tx.Value.ToInt().Sign())
+			require.Equal(t, "0x", hexutil.Encode(trace.Output))
+			require.Equal(t, "26da97a1348ac3e19d373967c33dfdd9", trace.ID)
+		default:
+			t.Fatalf("unexpected genesis record kind %d", record.kind)
+		}
 	}
-	require.Equal(t, expectedIDs, actualIDs)
-	require.Equal(t, "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", strings.ToLower(exportedBlockFile.Txs[len(exportedBlockFile.Txs)-1].To))
+	require.Equal(t, strings.ToLower(eAddress.Hex()), exportedBlockFile.Txs[len(exportedBlockFile.Txs)-1].To)
 	raw, err = json.MarshalIndent(manifest, "", "  ")
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(output, "manifest.json"), raw, 0o644))

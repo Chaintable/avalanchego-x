@@ -616,7 +616,11 @@ func pipelineGenesisAlloc(g *Genesis, expectedRoot common.Hash) (types.GenesisAl
 			checkDB.SetState(address, key, value)
 		}
 	}
-	if root := checkDB.IntermediateRoot(false); root != expectedRoot {
+	root := checkDB.IntermediateRoot(false)
+	if err := checkDB.Error(); err != nil {
+		return nil, fmt.Errorf("verify exported pipeline genesis state: %w", err)
+	}
+	if root != expectedRoot {
 		return nil, fmt.Errorf("incomplete pipeline genesis state: have %s, want %s", root, expectedRoot)
 	}
 	return alloc, nil
