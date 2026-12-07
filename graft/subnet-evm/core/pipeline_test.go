@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/ava-labs/avalanchego/graft/subnet-evm/consensus/dummy"
 	"github.com/ava-labs/avalanchego/graft/subnet-evm/core/tracing"
 	"github.com/ava-labs/avalanchego/graft/subnet-evm/params"
+	_ "github.com/ava-labs/avalanchego/graft/subnet-evm/precompile/registry"
 	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/core/rawdb"
 	"github.com/ava-labs/libevm/core/types"
@@ -221,4 +223,117 @@ func TestPipelineInvalidTransaction(t *testing.T) {
 	_, _, _, err = bc.processor.Process(block, bc.Genesis().Header(), state, vm.Config{Tracer: pipelineTracer})
 	require.ErrorContains(t, err, "nonce too high")
 	require.Empty(t, tracer.BlockCtx.BlockFile.Txs)
+}
+
+func TestPipelineApertumGenesisIncludesActivatedPrecompiles(t *testing.T) {
+	config := params.Copy(params.TestChainConfig)
+	config.ChainID = big.NewInt(2786)
+	raw, err := json.Marshal(params.GetExtra(&config))
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	admin := common.HexToAddress("0x1234")
+	minted := common.HexToAddress("0x5678")
+	allow := json.RawMessage(`{"blockTimestamp":0,"adminAddresses":["` + admin.Hex() + `"]}`)
+	fields["contractNativeMinterConfig"] = json.RawMessage(`{"blockTimestamp":0,"adminAddresses":["` + admin.Hex() + `"],"initialMint":{"` + minted.Hex() + `":"0x19"}}`)
+	fields["feeManagerConfig"] = allow
+	fields["rewardManagerConfig"] = allow
+	fields["warpConfig"] = json.RawMessage(`{"blockTimestamp":0,"quorumNumerator":67,"requirePrimaryNetworkSigners":true}`)
+	raw, err = json.Marshal(fields)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, params.GetExtra(&config)))
+	contract := common.HexToAddress("0xabcdef")
+	g := &Genesis{
+		Config: &config, GasLimit: params.GetExtra(&config).FeeConfig.GasLimit.Uint64(),
+		Alloc: types.GenesisAlloc{
+			admin: {Balance: big.NewInt(100)},
+			contract: {Balance: big.NewInt(3), Nonce: 7, Code: []byte{0x60, 0x01, 0x00},
+				Storage: map[common.Hash]common.Hash{common.HexToHash("0x1"): common.HexToHash("0x2")}},
+		},
+	}
+	alloc, err := pipelineGenesisAlloc(g, g.ToBlock().Root())
+	require.NoError(t, err)
+	require.Equal(t, big.NewInt(25), alloc[minted].Balance)
+	require.Equal(t, big.NewInt(100), alloc[admin].Balance)
+	require.Equal(t, g.Alloc[contract], alloc[contract])
+	for _, suffix := range []byte{1, 3, 4, 5} {
+		var address common.Address
+		address[0], address[19] = 2, suffix
+		require.Contains(t, alloc, address)
+		require.Equal(t, uint64(1), alloc[address].Nonce, address.Hex())
+		require.NotEmpty(t, alloc[address].Code, address.Hex())
+	}
+	feeManager := common.HexToAddress("0x0200000000000000000000000000000000000003")
+	require.NotEmpty(t, alloc[feeManager].Storage)
+	require.Len(t, g.Alloc, 2, "must not mutate the consensus genesis input")
+	_, err = pipelineGenesisAlloc(g, common.Hash{})
+	require.ErrorContains(t, err, "genesis root mismatch")
+	// Existing chains keep the exact original allocation semantics.
+	config.ChainID = big.NewInt(1)
+	unchanged, err := pipelineGenesisAlloc(g, common.Hash{})
+	require.NoError(t, err)
+	require.Equal(t, g.Alloc, unchanged)
+}
+
+// Export a supplied real genesis through the actual Pipeline serializer without
+// running a node or publishing to Kafka/S3. Used by local Leafage acceptance.
+func TestPipelineExportApertumGenesisFixture(t *testing.T) {
+	input := os.Getenv("APERTUM_GENESIS_FIXTURE")
+	if input == "" {
+		t.Skip("set APERTUM_GENESIS_FIXTURE, APERTUM_CHAIN_CONFIG_FIXTURE, and APERTUM_GENESIS_OUTPUT for real genesis acceptance")
+	}
+	output := os.Getenv("APERTUM_GENESIS_OUTPUT")
+	require.NotEmpty(t, output)
+	chainConfigPath := os.Getenv("APERTUM_CHAIN_CONFIG_FIXTURE")
+	require.NotEmpty(t, chainConfigPath)
+	raw, err := os.ReadFile(input)
+	require.NoError(t, err)
+	var g Genesis
+	require.NoError(t, json.Unmarshal(raw, &g))
+	// Apertum's published genesis omits network upgrade defaults that the VM
+	// applies before building its genesis block. Use the independently captured
+	// effective chain config so this fixture produces the node's canonical root.
+	chainConfigRaw, err := os.ReadFile(chainConfigPath)
+	require.NoError(t, err)
+	var chainConfigEnvelope struct {
+		Result json.RawMessage `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(chainConfigRaw, &chainConfigEnvelope))
+	require.NoError(t, json.Unmarshal(chainConfigEnvelope.Result, params.GetExtra(g.Config)))
+	require.NoError(t, params.SetEthUpgrades(g.Config))
+	require.Equal(t, big.NewInt(2786), g.Config.ChainID)
+	block := g.ToBlock()
+	require.Equal(t, common.HexToHash("0x3ed9cbe27a314885aef941b310909d10843f1103ad78a201f797566674eca24f"), block.Hash())
+	alloc, err := pipelineGenesisAlloc(&g, block.Root())
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(output, 0o755))
+	oldNode, oldChain := tracer.NodeXPusher, tracer.ChainTableBucketPusher
+	oldChainID, oldVersion, oldLeader := tracer.BizChainID, tracer.Version, leader.GlobalManager
+	t.Cleanup(func() {
+		tracer.NodeXPusher, tracer.ChainTableBucketPusher = oldNode, oldChain
+		tracer.BizChainID, tracer.Version, leader.GlobalManager = oldChainID, oldVersion, oldLeader
+	})
+	leader.GlobalManager = &leader.Manager{ManualMode: true, IsManualBackup: true}
+	tracer.BizChainID, tracer.Version = "2786", "c35ce4a5"
+	pushers := []*processor.PushProcessor{}
+	for _, bucket := range []string{"apertum-smoke-node-x", "apertum-smoke-chain"} {
+		pushers = append(pushers, &processor.PushProcessor{
+			Bucket: bucket, S3TempDir: t.TempDir(), S3DataCh: make(chan *processor.DataFile, 8),
+		})
+	}
+	tracer.NodeXPusher, tracer.ChainTableBucketPusher = pushers[0], pushers[1]
+	(&tracer.PipelineTracer{}).OnGenesisBlock(block, alloc)
+	manifest := []map[string]string{}
+	for _, pusher := range pushers {
+		for len(pusher.S3DataCh) > 0 {
+			file := <-pusher.S3DataCh
+			name := pusher.Bucket + "-" + strings.ReplaceAll(file.S3key, "/", "-")
+			require.NoError(t, os.WriteFile(filepath.Join(output, name), file.Data, 0o644))
+			manifest = append(manifest, map[string]string{"bucket": pusher.Bucket, "key": file.S3key, "kind": file.Kind, "file": name})
+		}
+	}
+	require.Len(t, manifest, 4)
+	raw, err = json.MarshalIndent(manifest, "", "  ")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(output, "manifest.json"), raw, 0o644))
 }

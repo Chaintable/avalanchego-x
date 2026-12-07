@@ -72,6 +72,7 @@ import (
 	"github.com/ava-labs/libevm/log"
 	"github.com/ava-labs/libevm/metrics"
 	"github.com/ava-labs/libevm/triedb"
+	"github.com/holiman/uint256"
 
 	// Force libevm metrics of the same name to be registered first.
 	_ "github.com/ava-labs/libevm/core"
@@ -543,10 +544,82 @@ func NewBlockChain(
 
 	if bc.hooks != nil && bc.hooks.OnGenesisBlock != nil {
 		if block := bc.CurrentBlock(); block.Number.Uint64() == 0 {
-			bc.hooks.OnGenesisBlock(bc.genesisBlock, genesis.Alloc)
+			alloc, err := pipelineGenesisAlloc(genesis, bc.genesisBlock.Root())
+			if err != nil {
+				bc.Stop()
+				return nil, fmt.Errorf("prepare pipeline genesis state: %w", err)
+			}
+			bc.hooks.OnGenesisBlock(bc.genesisBlock, alloc)
 		}
 	}
 	return bc, nil
+}
+
+// pipelineGenesisAlloc exports Apertum's effective genesis state, including
+// precompile activation and initial mint state that is absent from Genesis.Alloc.
+// Rebuild only in an isolated memory database with preimages enabled; neither
+// the node database nor the consensus genesis creation path is modified.
+func pipelineGenesisAlloc(g *Genesis, expectedRoot common.Hash) (types.GenesisAlloc, error) {
+	if g.Config.ChainID.Cmp(big.NewInt(2786)) != 0 {
+		return g.Alloc, nil
+	}
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+	cfg := *triedb.HashDefaults
+	cfg.Preimages = true
+	tdb := triedb.NewDatabase(db, &cfg)
+	defer tdb.Close()
+	block, err := g.toBlock(db, tdb)
+	if err != nil {
+		return nil, err
+	}
+	if block.Root() != expectedRoot {
+		return nil, fmt.Errorf("genesis root mismatch: have %s, want %s", block.Root(), expectedRoot)
+	}
+	sdb, err := state.New(block.Root(), extstate.NewDatabaseWithNodeDB(db, tdb), nil)
+	if err != nil {
+		return nil, err
+	}
+	dump := sdb.RawDump(&state.DumpConfig{})
+	alloc := make(types.GenesisAlloc, len(dump.Accounts))
+	for address, account := range dump.Accounts {
+		if !common.IsHexAddress(address) {
+			return nil, fmt.Errorf("genesis account preimage missing: %s", address)
+		}
+		balance, ok := new(big.Int).SetString(account.Balance, 10)
+		if !ok {
+			return nil, fmt.Errorf("invalid genesis balance for %s", address)
+		}
+		storage := make(map[common.Hash]common.Hash, len(account.Storage))
+		for key, value := range account.Storage {
+			storage[key] = common.HexToHash(value)
+		}
+		alloc[common.HexToAddress(address)] = types.Account{
+			Balance: balance, Nonce: account.Nonce, Code: account.Code, Storage: storage,
+		}
+	}
+	if err := sdb.Error(); err != nil {
+		return nil, err
+	}
+	// Dump helpers can skip entries on trie errors. Independently rebuild the
+	// root from the export alone, without precompile activation, to fail closed
+	// on missing accounts, storage preimages, or code.
+	checkDB, err := state.New(types.EmptyRootHash, extstate.NewDatabaseWithNodeDB(db, tdb), nil)
+	if err != nil {
+		return nil, err
+	}
+	for address, account := range alloc {
+		checkDB.SetBalance(address, uint256.MustFromBig(account.Balance))
+		checkDB.SetNonce(address, account.Nonce)
+		checkDB.SetCode(address, account.Code)
+		for key, value := range account.Storage {
+			checkDB.SetState(address, key, value)
+		}
+	}
+	if root := checkDB.IntermediateRoot(false); root != expectedRoot {
+		return nil, fmt.Errorf("incomplete pipeline genesis state: have %s, want %s", root, expectedRoot)
+	}
+	return alloc, nil
 }
 
 // writeBlockAcceptedIndices writes any indices that must be persisted for accepted block.
