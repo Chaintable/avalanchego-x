@@ -27,12 +27,12 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Set artifact identity
         run: |
           echo "GO_VERSION=$(awk '/^go / {print $2; exit}' go.mod)" >> "$GITHUB_ENV"
           echo "IMAGE_TAG=amd64-$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
       - name: Check metrics and Pipeline hooks
@@ -41,9 +41,9 @@ jobs:
           go test ./vms/saevm/cchain -run '^TestPipelineTracer' -count=1
           cd graft/subnet-evm
           go test ./core -run '^TestPipeline(ReplaySyntheticChainFromGenesis|EmptyStateCommit|InvalidTransaction)$' -count=1
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Build complete writer
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: Dockerfile.apertum
@@ -68,13 +68,13 @@ jobs:
           docker run --rm --network none --entrypoint /bin/sh "$image" -ec 'test -s /etc/ssl/certs/ca-certificates.crt; sha256sum /avalanchego/build/avalanchego /avalanchego/build/plugins/VpZ47y5KN9XLDsaBQWEemUCse5UyBSa5kKuN5pALtzoETEena' | tee binary-sha256.txt
       - name: Configure AWS publishing role
         if: ${{ inputs.publish && github.ref == 'refs/heads/apertum' }}
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           role-to-assume: arn:aws:iam::294354037686:role/chaintable-avalanchego-x-ecr-public-push
           aws-region: us-east-1
       - name: Login to ECR Public
         if: ${{ inputs.publish && github.ref == 'refs/heads/apertum' }}
-        uses: aws-actions/amazon-ecr-login@v2
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
         with:
           registry-type: public
       - name: Publish verified image
@@ -90,7 +90,7 @@ jobs:
             cat image-manifest.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: apertum-build-metadata
           path: |
