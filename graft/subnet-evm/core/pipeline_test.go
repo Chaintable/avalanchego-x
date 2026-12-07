@@ -2,9 +2,11 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -324,15 +326,74 @@ func TestPipelineExportApertumGenesisFixture(t *testing.T) {
 	tracer.NodeXPusher, tracer.ChainTableBucketPusher = pushers[0], pushers[1]
 	(&tracer.PipelineTracer{}).OnGenesisBlock(block, alloc)
 	manifest := []map[string]string{}
+	var exportedBlockFile *ptypes.BlockFile
+	var exportedStateDiff *ptypes.BlockStorageDiff
 	for _, pusher := range pushers {
 		for len(pusher.S3DataCh) > 0 {
 			file := <-pusher.S3DataCh
+			switch file.Kind {
+			case "block_file":
+				exportedBlockFile = new(ptypes.BlockFile)
+				require.NoError(t, pipelineutil.DecodeFromGzipJson(file.Data, exportedBlockFile))
+			case "state_diff":
+				exportedStateDiff = new(ptypes.BlockStorageDiff)
+				require.NoError(t, pipelineutil.DecodeFromRlp(file.Data, exportedStateDiff))
+			case "block_header":
+				var header ptypes.Header
+				require.NoError(t, pipelineutil.DecodeFromGzipJson(file.Data, &header))
+				require.Equal(t, block.Hash(), header.Hash)
+				require.Equal(t, uint64(0), header.Number.ToInt().Uint64())
+			case "block_file_validation":
+				var validation ptypes.BlockValidation
+				require.NoError(t, pipelineutil.DecodeFromGzipJson(file.Data, &validation))
+				require.NotZero(t, validation.ValidationHash)
+			default:
+				t.Fatalf("unexpected Pipeline output kind %q", file.Kind)
+			}
 			name := pusher.Bucket + "-" + strings.ReplaceAll(file.S3key, "/", "-")
 			require.NoError(t, os.WriteFile(filepath.Join(output, name), file.Data, 0o644))
 			manifest = append(manifest, map[string]string{"bucket": pusher.Bucket, "key": file.S3key, "kind": file.Kind, "file": name})
 		}
 	}
 	require.Len(t, manifest, 4)
+	require.NotNil(t, exportedBlockFile)
+	require.NotNil(t, exportedStateDiff)
+	require.Equal(t, block.Root(), exportedStateDiff.Hash)
+	require.Equal(t, types.EmptyRootHash, exportedStateDiff.ParentHash)
+	require.Len(t, exportedStateDiff.NewAccounts, len(alloc))
+	require.Len(t, exportedBlockFile.Txs, len(exportedBlockFile.Traces))
+
+	// Match the document's deterministic allocation order, then put the E-address
+	// record last. Every synthetic ID must be a valid bytes32 and every trace must
+	// refer to the corresponding synthetic transaction.
+	addresses := make([]common.Address, 0, len(alloc))
+	for address := range alloc {
+		addresses = append(addresses, address)
+	}
+	sort.Slice(addresses, func(i, j int) bool { return addresses[i].Hex() < addresses[j].Hex() })
+	expectedIDs := make([]string, 0, len(exportedBlockFile.Txs))
+	for _, address := range addresses {
+		account := alloc[address]
+		addressLower := strings.ToLower(address.Hex())
+		if account.Balance != nil && account.Balance.Sign() > 0 {
+			expectedIDs = append(expectedIDs, fmt.Sprintf("0xgenesis01%013d%s", 0, addressLower))
+		}
+		if len(account.Code) > 0 {
+			expectedIDs = append(expectedIDs, fmt.Sprintf("0xgenesis02%013d%s", 0, addressLower))
+		}
+	}
+	expectedIDs = append(expectedIDs, fmt.Sprintf("0xgenesis03%013d%s", 0, "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"))
+	actualIDs := make([]string, 0, len(exportedBlockFile.Txs))
+	for i, tx := range exportedBlockFile.Txs {
+		actualIDs = append(actualIDs, tx.ID)
+		require.Len(t, tx.ID, 66, "transaction %d id %q must match Pipeline's synthetic genesis ID format", i, tx.ID)
+		require.True(t, strings.HasPrefix(tx.ID, "0xgenesis"), "transaction %d id %q must use Pipeline's synthetic genesis prefix", i, tx.ID)
+		require.Equal(t, int64(i), tx.TransactionIndex)
+		require.Equal(t, tx.ID, exportedBlockFile.Traces[i].TxID)
+		require.Equal(t, pipelineutil.ToHash([]string{tx.ID, "", "0"}), exportedBlockFile.Traces[i].ID)
+	}
+	require.Equal(t, expectedIDs, actualIDs)
+	require.Equal(t, "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", strings.ToLower(exportedBlockFile.Txs[len(exportedBlockFile.Txs)-1].To))
 	raw, err = json.MarshalIndent(manifest, "", "  ")
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(output, "manifest.json"), raw, 0o644))
