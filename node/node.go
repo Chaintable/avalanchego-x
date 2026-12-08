@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -1327,8 +1328,14 @@ func (n *Node) initMetricsAPI() error {
 
 	mux := http.NewServeMux()
 
+	// Plugin VM metrics carry a vm_eth_ prefix after rpcchainvm aggregation.
+	// Re-export chain and Pipeline metric families under their common names so
+	// shared Writer dashboards can query them consistently across VM types.
+	aliasReg := prometheus.NewRegistry()
+	aliasReg.MustRegister(newPipelineMetricAliaser(n.MetricsGatherer))
+
 	promHandler := promhttp.HandlerFor(
-		n.MetricsGatherer,
+		prometheus.Gatherers{n.MetricsGatherer, aliasReg},
 		promhttp.HandlerOpts{},
 	)
 
@@ -1357,6 +1364,77 @@ func (n *Node) initMetricsAPI() error {
 		"metrics",
 		"",
 	)
+}
+
+// pipelineMetricAliaser re-emits plugin chain and Pipeline metrics, which
+// rpcchainvm exposes with a vm_eth_ prefix, under the bare names used by the
+// shared Writer dashboards. Original metric families remain available.
+type pipelineMetricAliaser struct {
+	source prometheus.Gatherer
+}
+
+func bareAliasName(name string) (string, bool) {
+	bare, ok := strings.CutPrefix(name, "vm_eth_")
+	if !ok {
+		return "", false
+	}
+	if !strings.HasPrefix(bare, "chain_") && !strings.HasPrefix(bare, "pipeline_") {
+		return "", false
+	}
+	return bare, true
+}
+
+func newPipelineMetricAliaser(source prometheus.Gatherer) *pipelineMetricAliaser {
+	return &pipelineMetricAliaser{source: source}
+}
+
+func (*pipelineMetricAliaser) Describe(chan<- *prometheus.Desc) {}
+
+func (a *pipelineMetricAliaser) Collect(ch chan<- prometheus.Metric) {
+	mfs, err := a.source.Gather()
+	if err != nil {
+		return
+	}
+	for _, mf := range mfs {
+		bareName, ok := bareAliasName(mf.GetName())
+		if !ok {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			labelNames := make([]string, 0, len(m.GetLabel()))
+			labelValues := make([]string, 0, len(m.GetLabel()))
+			for _, lp := range m.GetLabel() {
+				labelNames = append(labelNames, lp.GetName())
+				labelValues = append(labelValues, lp.GetValue())
+			}
+			desc := prometheus.NewDesc(bareName, "", labelNames, nil)
+			var (
+				aliased prometheus.Metric
+				err     error
+			)
+			switch {
+			case m.GetGauge() != nil:
+				aliased, err = prometheus.NewConstMetric(
+					desc, prometheus.GaugeValue, m.GetGauge().GetValue(), labelValues...)
+			case m.GetCounter() != nil:
+				aliased, err = prometheus.NewConstMetric(
+					desc, prometheus.CounterValue, m.GetCounter().GetValue(), labelValues...)
+			case m.GetSummary() != nil:
+				s := m.GetSummary()
+				quantiles := make(map[float64]float64, len(s.GetQuantile()))
+				for _, q := range s.GetQuantile() {
+					quantiles[q.GetQuantile()] = q.GetValue()
+				}
+				aliased, err = prometheus.NewConstSummary(
+					desc, s.GetSampleCount(), s.GetSampleSum(), quantiles, labelValues...)
+			default:
+				continue
+			}
+			if err == nil {
+				ch <- aliased
+			}
+		}
+	}
 }
 
 // initAdminAPI initializes the Admin API service
